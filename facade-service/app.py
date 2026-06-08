@@ -1,19 +1,38 @@
-from flask import Flask, request, jsonify
+import os
+import random
 import requests
 import uuid
 import time
 import threading
+from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-LOGGING_URL = "http://logging-service:5001"
-COUNTER_URL = "http://counter-service:5002"
+LOGGING_SERVICES = os.environ.get(
+    "LOGGING_SERVICES",
+    "logging-service-1:5001,logging-service-2:5001,logging-service-3:5001"
+).split(",")
+
+COUNTER_URL = os.environ.get("COUNTER_URL", "http://counter-service:5002")
 
 stats_lock = threading.Lock()
 logging_total_time = 0.0
 counter_total_time = 0.0
 logging_calls = 0
 counter_calls = 0
+
+def get_logging_url():
+    services = LOGGING_SERVICES.copy()
+    random.shuffle(services)
+    for service in services:
+        url = f"http://{service}"
+        try:
+            resp = requests.get(f"{url}/health", timeout=2)
+            if resp.status_code == 200:
+                return url
+        except:
+            print(f"[FACADE] {service} недоступний, пробуємо наступний...", flush=True)
+    raise Exception("Всі logging-service недоступні!")
 
 @app.route("/transaction", methods=["POST"])
 def post_transaction():
@@ -33,7 +52,8 @@ def post_transaction():
     def send_log():
         global logging_total_time, logging_calls
         t0 = time.time()
-        resp = requests.post(f"{LOGGING_URL}/log", json=payload, timeout=10)
+        url = get_logging_url()
+        resp = requests.post(f"{url}/log", json=payload, timeout=10)
         elapsed = time.time() - t0
         with stats_lock:
             logging_total_time += elapsed
@@ -71,7 +91,8 @@ def get_user(user_id):
         counter_calls += 1
 
     t0 = time.time()
-    logs_resp = requests.get(f"{LOGGING_URL}/logs/{user_id}", timeout=10)
+    url = get_logging_url()
+    logs_resp = requests.get(f"{url}/logs/{user_id}", timeout=10)
     with stats_lock:
         logging_total_time += time.time() - t0
         logging_calls += 1
@@ -110,4 +131,4 @@ def reset_stats():
     return jsonify({"status": "reset"}), 200
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, threaded=True)
+    app.run(host="0.0.0.0", port=5000)

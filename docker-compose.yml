@@ -1,29 +1,131 @@
 version: "3.3"
 
 services:
-  logging-service:
-    build: ./logging-service
-    container_name: logging-service
+  # PostgreSQL для counter-service
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      - POSTGRES_DB=banking
+      - POSTGRES_USER=admin
+      - POSTGRES_PASSWORD=admin123
     ports:
-      - "5001:5001"
+      - "5432:5432"
     networks:
       - banking
 
+  # Hazelcast кластер для logging-service
+  hazelcast1:
+    image: hazelcast/hazelcast:5.4
+    container_name: hazelcast1
+    environment:
+      - JAVA_OPTS=-Xmx512m -Dhz.cp-subsystem.cp-member-count=3
+    volumes:
+      - ./hazelcast-config/hazelcast.xml:/opt/hazelcast/config/hazelcast.xml
+    ports:
+      - "5701:5701"
+    networks:
+      - banking
+
+  hazelcast2:
+    image: hazelcast/hazelcast:5.4
+    container_name: hazelcast2
+    environment:
+      - JAVA_OPTS=-Xmx512m -Dhz.cp-subsystem.cp-member-count=3
+    volumes:
+      - ./hazelcast-config/hazelcast.xml:/opt/hazelcast/config/hazelcast.xml
+    ports:
+      - "5702:5701"
+    networks:
+      - banking
+
+  hazelcast3:
+    image: hazelcast/hazelcast:5.4
+    container_name: hazelcast3
+    environment:
+      - JAVA_OPTS=-Xmx512m -Dhz.cp-subsystem.cp-member-count=3
+    volumes:
+      - ./hazelcast-config/hazelcast.xml:/opt/hazelcast/config/hazelcast.xml
+    ports:
+      - "5703:5701"
+    networks:
+      - banking
+
+  # 3 копії logging-service
+  logging-service-1:
+    build: ./logging-service
+    container_name: logging-service-1
+    environment:
+      - SERVICE_ID=logging-service-1
+      - HZ_ADDRESSES=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+    ports:
+      - "5001:5001"
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    networks:
+      - banking
+
+  logging-service-2:
+    build: ./logging-service
+    container_name: logging-service-2
+    environment:
+      - SERVICE_ID=logging-service-2
+      - HZ_ADDRESSES=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+    ports:
+      - "5011:5001"
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    networks:
+      - banking
+
+  logging-service-3:
+    build: ./logging-service
+    container_name: logging-service-3
+    environment:
+      - SERVICE_ID=logging-service-3
+      - HZ_ADDRESSES=hazelcast1:5701,hazelcast2:5701,hazelcast3:5701
+    ports:
+      - "5021:5001"
+    depends_on:
+      - hazelcast1
+      - hazelcast2
+      - hazelcast3
+    networks:
+      - banking
+
+  # counter-service з PostgreSQL
   counter-service:
     build: ./counter-service
     container_name: counter-service
+    environment:
+      - DB_HOST=postgres
+      - DB_NAME=banking
+      - DB_USER=admin
+      - DB_PASSWORD=admin123
     ports:
       - "5002:5002"
+    depends_on:
+      - postgres
     networks:
       - banking
 
+  # facade-service
   facade-service:
     build: ./facade-service
     container_name: facade-service
+    environment:
+      - LOGGING_SERVICES=logging-service-1:5001,logging-service-2:5001,logging-service-3:5001
+      - COUNTER_URL=http://counter-service:5002
     ports:
       - "5000:5000"
     depends_on:
-      - logging-service
+      - logging-service-1
+      - logging-service-2
+      - logging-service-3
       - counter-service
     networks:
       - banking
