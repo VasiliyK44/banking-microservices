@@ -5,15 +5,19 @@ import uuid
 import time
 import threading
 from flask import Flask, request, jsonify
+import hazelcast
 
 app = Flask(__name__)
 
-LOGGING_SERVICES = os.environ.get(
-    "LOGGING_SERVICES",
-    "logging-service-1:5001,logging-service-2:5001,logging-service-3:5001"
-).split(",")
+CONFIG_SERVER = os.environ.get("CONFIG_SERVER", "http://config-server:5003")
+HZ_ADDRESSES = os.environ.get("HZ_ADDRESSES", "hazelcast1:5701").split(",")
 
-COUNTER_URL = os.environ.get("COUNTER_URL", "http://counter-service:5002")
+hz_client = hazelcast.HazelcastClient(
+    cluster_members=HZ_ADDRESSES,
+    cluster_name="dev"
+)
+tx_queue = hz_client.get_queue("transactions-queue").blocking()
+print("[FACADE] Підключено до Hazelcast Queue!", flush=True)
 
 stats_lock = threading.Lock()
 logging_total_time = 0.0
@@ -22,21 +26,36 @@ logging_calls = 0
 counter_calls = 0
 
 def get_logging_url():
-    services = LOGGING_SERVICES.copy()
-    random.shuffle(services)
-    for service in services:
-        url = f"http://{service}"
-        try:
-            resp = requests.get(f"{url}/health", timeout=2)
-            if resp.status_code == 200:
-                return url
-        except:
-            print(f"[FACADE] {service} недоступний, пробуємо наступний...", flush=True)
-    raise Exception("Всі logging-service недоступні!")
+    try:
+        resp = requests.get(f"{CONFIG_SERVER}/services/logging-service", timeout=3)
+        urls = resp.json().get("urls", [])
+        if not urls:
+            raise Exception("Немає доступних logging-service")
+        random.shuffle(urls)
+        for url in urls:
+            try:
+                r = requests.get(f"{url}/health", timeout=2)
+                if r.status_code == 200:
+                    return url
+            except:
+                print(f"[FACADE] {url} недоступний", flush=True)
+        raise Exception("Всі logging-service недоступні")
+    except Exception as e:
+        raise Exception(f"Config server error: {e}")
+
+def get_counter_url():
+    try:
+        resp = requests.get(f"{CONFIG_SERVER}/services/counter-service", timeout=3)
+        urls = resp.json().get("urls", [])
+        if urls:
+            return urls[0]
+        raise Exception("Немає counter-service")
+    except Exception as e:
+        raise Exception(f"Config server error: {e}")
 
 @app.route("/transaction", methods=["POST"])
 def post_transaction():
-    global logging_total_time, counter_total_time, logging_calls, counter_calls
+    global logging_total_time, logging_calls
     data = request.get_json()
     user_id = data["user_id"]
     amount = float(data["amount"])
@@ -46,46 +65,28 @@ def post_transaction():
     payload = {"transaction_id": tx_id, "user_id": user_id,
                "amount": amount, "timestamp": timestamp}
 
-    log_result = {}
-    counter_result = {}
+    # Відправляємо в чергу асинхронно
+    tx_queue.put(payload)
+    print(f"[FACADE] tx={tx_id[:8]} user={user_id} amount={amount:+.2f} -> queue", flush=True)
 
-    def send_log():
-        global logging_total_time, logging_calls
-        t0 = time.time()
-        url = get_logging_url()
-        resp = requests.post(f"{url}/log", json=payload, timeout=10)
-        elapsed = time.time() - t0
-        with stats_lock:
-            logging_total_time += elapsed
-            logging_calls += 1
-        log_result["status"] = resp.status_code
+    # Логуємо синхронно
+    t0 = time.time()
+    url = get_logging_url()
+    requests.post(f"{url}/log", json=payload, timeout=10)
+    elapsed = time.time() - t0
+    with stats_lock:
+        logging_total_time += elapsed
+        logging_calls += 1
 
-    def send_counter():
-        global counter_total_time, counter_calls
-        t0 = time.time()
-        resp = requests.post(f"{COUNTER_URL}/transaction", json=payload, timeout=10)
-        elapsed = time.time() - t0
-        with stats_lock:
-            counter_total_time += elapsed
-            counter_calls += 1
-        counter_result["data"] = resp.json()
-
-    t_log = threading.Thread(target=send_log)
-    t_cnt = threading.Thread(target=send_counter)
-    t_log.start()
-    t_cnt.start()
-    t_log.join()
-    t_cnt.join()
-
-    balance = counter_result["data"]["balance"]
-    print(f"[FACADE] tx={tx_id[:8]} user={user_id} amount={amount:+.2f} balance={balance}", flush=True)
-    return jsonify({"transaction_id": tx_id, "balance": balance}), 200
+    return jsonify({"transaction_id": tx_id, "queued": True}), 200
 
 @app.route("/user/<user_id>", methods=["GET"])
 def get_user(user_id):
     global counter_total_time, counter_calls, logging_total_time, logging_calls
+
     t0 = time.time()
-    balance_resp = requests.get(f"{COUNTER_URL}/balance/{user_id}", timeout=10)
+    counter_url = get_counter_url()
+    balance_resp = requests.get(f"{counter_url}/balance/{user_id}", timeout=10)
     with stats_lock:
         counter_total_time += time.time() - t0
         counter_calls += 1
@@ -106,7 +107,8 @@ def get_user(user_id):
 def get_accounts():
     global counter_total_time, counter_calls
     t0 = time.time()
-    resp = requests.get(f"{COUNTER_URL}/balances", timeout=10)
+    counter_url = get_counter_url()
+    resp = requests.get(f"{counter_url}/balances", timeout=10)
     with stats_lock:
         counter_total_time += time.time() - t0
         counter_calls += 1

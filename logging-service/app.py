@@ -1,11 +1,15 @@
 import os
+import time
 import hazelcast
+import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
 SERVICE_ID = os.environ.get("SERVICE_ID", "logging-service-1")
+SERVICE_URL = os.environ.get("SERVICE_URL", "http://logging-service-1:5001")
 HZ_ADDRESSES = os.environ.get("HZ_ADDRESSES", "hazelcast1:5701").split(",")
+CONFIG_SERVER = os.environ.get("CONFIG_SERVER", "http://config-server:5003")
 
 print(f"[{SERVICE_ID}] Підключення до Hazelcast: {HZ_ADDRESSES}", flush=True)
 
@@ -16,6 +20,21 @@ hz_client = hazelcast.HazelcastClient(
 
 transactions = hz_client.get_map("transactions").blocking()
 print(f"[{SERVICE_ID}] Підключено до Hazelcast!", flush=True)
+
+def register_on_config_server():
+    for i in range(10):
+        try:
+            requests.post(f"{CONFIG_SERVER}/register", json={
+                "name": "logging-service",
+                "url": SERVICE_URL
+            }, timeout=5)
+            print(f"[{SERVICE_ID}] Зареєстровано в config-server", flush=True)
+            return
+        except Exception as e:
+            print(f"[{SERVICE_ID}] Очікування config-server... ({i+1}/10)", flush=True)
+            time.sleep(3)
+
+register_on_config_server()
 
 @app.route("/log", methods=["POST"])
 def log_transaction():
@@ -29,14 +48,11 @@ def log_transaction():
 def get_user_logs(user_id):
     all_values = transactions.values()
     user_txs = [v for v in all_values if v["user_id"] == user_id]
-    print(f"[{SERVICE_ID}] GET logs для user={user_id}, знайдено: {len(user_txs)}", flush=True)
     return jsonify(user_txs), 200
 
 @app.route("/logs", methods=["GET"])
 def get_all_logs():
-    all_txs = list(transactions.values())
-    print(f"[{SERVICE_ID}] GET всіх логів: {len(all_txs)}", flush=True)
-    return jsonify(all_txs), 200
+    return jsonify(list(transactions.values())), 200
 
 @app.route("/health", methods=["GET"])
 def health():
