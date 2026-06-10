@@ -1,40 +1,66 @@
 import os
 import time
+import consul
 import hazelcast
-import requests
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
 SERVICE_ID = os.environ.get("SERVICE_ID", "logging-service-1")
-SERVICE_URL = os.environ.get("SERVICE_URL", "http://logging-service-1:5001")
-HZ_ADDRESSES = os.environ.get("HZ_ADDRESSES", "hazelcast1:5701").split(",")
-CONFIG_SERVER = os.environ.get("CONFIG_SERVER", "http://config-server:5003")
+SERVICE_HOST = os.environ.get("SERVICE_HOST", "logging-service-1")
+SERVICE_PORT = int(os.environ.get("SERVICE_PORT", 5001))
+CONSUL_HOST = os.environ.get("CONSUL_HOST", "consul")
 
-print(f"[{SERVICE_ID}] Підключення до Hazelcast: {HZ_ADDRESSES}", flush=True)
+def get_consul_client():
+    for i in range(10):
+        try:
+            c = consul.Consul(host=CONSUL_HOST)
+            c.agent.self()
+            return c
+        except Exception as e:
+            print(f"[{SERVICE_ID}] Очікування Consul... ({i+1}/10)", flush=True)
+            time.sleep(3)
+    raise Exception("Consul недоступний")
 
+consul_client = get_consul_client()
+
+# Читаємо KV з Consul
+def get_kv(key):
+    for i in range(10):
+        try:
+            _, data = consul_client.kv.get(key)
+            if data:
+                return data["Value"].decode("utf-8")
+        except:
+            pass
+        print(f"[{SERVICE_ID}] Очікування KV {key}... ({i+1}/10)", flush=True)
+        time.sleep(3)
+    raise Exception(f"KV {key} не знайдено")
+
+hz_addresses = get_kv("config/hazelcast/addresses").split(",")
+hz_cluster = get_kv("config/hazelcast/cluster-name")
+
+print(f"[{SERVICE_ID}] Підключення до Hazelcast: {hz_addresses}", flush=True)
 hz_client = hazelcast.HazelcastClient(
-    cluster_members=HZ_ADDRESSES,
-    cluster_name="dev"
+    cluster_members=hz_addresses,
+    cluster_name=hz_cluster
 )
-
 transactions = hz_client.get_map("transactions").blocking()
 print(f"[{SERVICE_ID}] Підключено до Hazelcast!", flush=True)
 
-def register_on_config_server():
-    for i in range(10):
-        try:
-            requests.post(f"{CONFIG_SERVER}/register", json={
-                "name": "logging-service",
-                "url": SERVICE_URL
-            }, timeout=5)
-            print(f"[{SERVICE_ID}] Зареєстровано в config-server", flush=True)
-            return
-        except Exception as e:
-            print(f"[{SERVICE_ID}] Очікування config-server... ({i+1}/10)", flush=True)
-            time.sleep(3)
-
-register_on_config_server()
+# Реєстрація в Consul
+consul_client.agent.service.register(
+    name="logging-service",
+    service_id=SERVICE_ID,
+    address=SERVICE_HOST,
+    port=SERVICE_PORT,
+    check=consul.Check.http(
+        f"http://{SERVICE_HOST}:{SERVICE_PORT}/health",
+        interval="10s",
+        timeout="5s"
+    )
+)
+print(f"[{SERVICE_ID}] Зареєстровано в Consul", flush=True)
 
 @app.route("/log", methods=["POST"])
 def log_transaction():
@@ -59,4 +85,4 @@ def health():
     return jsonify({"status": "ok", "service": SERVICE_ID}), 200
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001)
+    app.run(host="0.0.0.0", port=SERVICE_PORT)

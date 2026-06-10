@@ -1,5 +1,6 @@
 flask==2.3.3
 requests==2.31.0
 hazelcast-python-client==5.4.0
+python-consul==1.1.0
 gunicorn==21.2.0
 eventlet==0.36.1
